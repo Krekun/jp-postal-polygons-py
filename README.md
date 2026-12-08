@@ -1,50 +1,56 @@
 # jp-postal-polygons
 
-日本全国の7桁郵便番号エリアの推定境界・人口・世帯数をPythonから取得する軽量ライブラリ。
+日本全国の7桁郵便番号エリアの推定境界・人口・世帯数を Python から取得する軽量ライブラリ。
 
-[jp-postal-polygons](https://github.com/Krekun/jp-postal-polygons) の公開データを利用し、必要なファイルをオンラインで取得・キャッシュします。APIキー不要。取得済みデータやローカルファイルを指定した完全オフライン利用にも対応します。
-
+[jp-postal-polygons](https://github.com/Krekun/jp-postal-polygons) の公開データを利用し、必要なファイルをオンラインで取得・キャッシュします。API キー不要。取得済みデータやローカルファイルを指定した完全オフライン利用にも対応します。
 
 ## インストール
 
 ```bash
 pip install jp-postal-polygons
+# または uv を利用する場合
+uv add jp-postal-polygons
 ```
 
 GeoPandas・Shapely は標準依存です。追加インストールなしでポリゴン取得・空間検索ができます。
 
 ## クイックスタート
 
-> [!NOTE]
-> 初回利用時は、1つの郵便番号のみを照会する場合（`get()` / `stats()` を含む）でも、全国の `japan_postal_areas.parquet`（約 273 MB）をキャッシュへダウンロードします。2回目以降はキャッシュから高速に読み込みます。
+> **Note:** 初回利用時は、1つの郵便番号のみを照会する場合（`get_area()` / `get_population()` 等を含む）でも、全国の `japan_postal_areas.parquet`（約 273 MB）をキャッシュへダウンロードします。2回目以降はキャッシュから高速に読み込みます。
 
 ```python
 import jp_postal_polygons as jpp
 
-# 郵便番号の推定境界をGeoDataFrameとして取得
-gdf = jpp.load(postal="450-0002")
+# 郵便番号の推定境界を GeoDataFrame として取得
+gdf = jpp.get_geography(postal_code="450-0002")
 print(gdf.geometry, gdf.crs)
 ```
 
-### 属性と地域データの取得
+### 人口・世帯数・統計と境界の取得
 
 ```python
 import jp_postal_polygons as jpp
 
-# 郵便番号から属性を取得（ジオメトリなし）
-area = jpp.get("450-0002")
-print(area.status, area.records)
-print(area.population_est, area.households_est)
+# 1つの郵便番号の詳細属性・収録状態を取得（ジオメトリなし）
+area = jpp.get_area("450-0002")
+print(area.status, area.population_est, area.households_est)
 
-# 愛知県の属性をPandas DataFrameで取得
-stats = jpp.stats(pref="23")
+# 愛知県の推計人口を DataFrame で取得（軽量・ジオメトリをロードしない）
+pop_df = jpp.get_population(prefecture="23")
 
-# 愛知県の境界をGeoDataFrameで取得
-gdf = jpp.load(pref="23")
-gdf.plot(column="population_est", legend=True)
+# geometry=True を指定すると、境界ポリゴン付きの GeoDataFrame を返す
+pop_gdf = jpp.get_population(prefecture="23", geometry=True)
+pop_gdf.plot(column="population_est", legend=True)
 
-# 郵便番号の境界（自治体別Featureを保持）
-features = jpp.geometry("4500002")
+# 世帯数や任意の統計項目を指定して取得
+hh_df = jpp.get_households(prefecture="23")
+stats_df = jpp.get_statistics(
+    prefecture="23",
+    variables=["postal_code", "population_est", "households_est", "area_m2"],
+)
+
+# 郵便番号の GeoJSON FeatureCollection（自治体別 Feature を無断 union せず保持）
+fc = jpp.get_geojson("450-0002")
 ```
 
 ## 座標から推定郵便番号を検索
@@ -54,20 +60,38 @@ result = jpp.locate(lat=35.1709, lon=136.8815)
 print(result.status, result.matches)
 ```
 
-境界上や重複領域では複数候補を返します。検索結果は推定区域に基づき、正式な配達先郵便番号を保証しません。
+境界上や重複領域では複数候補（`status="ambiguous"`）を返します。検索結果は推定区域に基づき、正式な配達先郵便番号を保証しません。
 
-## データ分析
+## 面積按分と国勢調査ウェイト表（`get_census_weights`）とは？
 
-```python
-# 市区町村・複数郵便番号で絞り込み
-stats = jpp.stats(municipality="23105")
-areas = jpp.load(postal=["4500002", "1000005"])
+### なぜ「面積按分」が必要なのか
+日本の**郵便番号エリア**と**国勢調査の小地域（町丁・字等）**は、境界線が1対1で一致しません。1つの小地域が複数の郵便番号にまたがったり、逆に1つの郵便番号が複数の小地域にまたがったりします。
 
-# 国勢調査小地域との面積按分対応表
-cw = jpp.crosswalk(pref="23")
+そこで、小地域ポリゴンと郵便番号ポリゴンが**重なり合う面積の割合（`area_weight`）**に応じて、国勢調査の統計値（人口・世帯数など）を郵便番号側へ比例配分する手法を**面積按分（area-weighted apportionment）**と呼びます。
+
+```text
+[国勢調査 小地域 (census_key)] ──(重なり面積の割合 area_weight)──▶ [郵便番号 (postal_code)]
+   例: 65歳以上人口 = 100人        area_weight = 0.60             ▶ 60人 を配分
+                                   area_weight = 0.40             ▶ 40人 を配分
 ```
 
-`areas` / `stats` の1行は `(municipality_code, postal_code)` の組み合わせです。郵便番号だけでは一意にならない場合があります（`crosswalk` は国勢調査小地域 `KEY_CODE` との対応を持ちます）。コードは必ず文字列として扱ってください。
+### 独自の国勢調査データを郵便番号単位へ集計する例
+`get_census_weights()` を使うと、本ライブラリに収録されている総人口・世帯数以外の**任意の国勢調査小地域データ**（例：年齢別人口、就業者数など）も郵便番号単位へ変換できます。
+
+```python
+import jp_postal_polygons as jpp
+
+# 愛知県の面積按分ウェイト表を取得
+weights = jpp.get_census_weights(prefecture="23")
+
+# 例: 手元の国勢調査小地域データ (census_key, elderly_pop) を結合して郵便番号別に集計
+merged = weights.merge(census_df, on="census_key", how="left")
+merged["elderly_est"] = merged["elderly_pop"] * merged["area_weight"]
+by_postal = merged.groupby("postal_code", dropna=False)["elderly_est"].sum()
+```
+
+- 既定（`include_unallocated=True`）では、主地図の郵便番号に割り当てられなかった小地域行（`postal_code` が `NULL`）も保持します。これにより、市区町村単位の合計値が元の国勢調査と一致します（`postal_code` を明示指定した場合は `NULL` 行を含みません）。
+- コード類（`prefecture` / `municipality` / `postal_code`）は先頭ゼロ保持のため**必ず文字列**で指定してください（`int` は `ValueError` になります）。
 
 ## オフライン・バージョン固定
 
@@ -75,28 +99,30 @@ cw = jpp.crosswalk(pref="23")
 client = jpp.Client(version="v2026.12.1")
 client.download()  # 全国ファイルを一括取得（datasets=[...] で部分指定も可）
 
-# 取得済みデータのみ使う
+# 取得済みデータのみ使う（完全ゼロ通信）
 client = jpp.Client(version="v2026.12.1", offline=True)
-gdf = client.load(pref="23")
+gdf = client.get_geography(prefecture="23")
 
-# 展開済みのプロジェクト配布ファイルを利用する
+# 展開済みのローカルディレクトリを利用する（完全ゼロ通信）
 client = jpp.Client(data_dir="./dist/v2026.12.1", offline=True)
-gdf = client.load(pref="23")
+gdf = client.get_geography(prefecture="23")
 ```
 
-オンライン利用時も検索する住所・座標を外部APIへ送信しません。静的ファイルの取得先には通常のHTTP接続情報が伝わります。
+オンライン利用時も検索する住所・座標を外部 API へ送信しません。静的ファイルの取得先には通常の HTTP 接続情報が伝わります。
 
-## API一覧
+## API 一覧
 
 | API | 内容 | 返却型 |
 |---|---|---|
-| `get(postal, municipality=None)` | 郵便番号の属性・収録状態 | `PostalLookup` |
-| `stats(...)` | ジオメトリなしの属性表 | pandas.DataFrame |
-| `load(...)` | 推定境界付きデータ | geopandas.GeoDataFrame |
-| `geometry(postal, municipality=None)` | 対象レコードの境界 | GeoJSON FeatureCollection |
-| `locate(*, lat, lon, pref=None)` | 推定境界による包含検索 | `LocationResult` |
-| `crosswalk(...)` | 国勢調査小地域との按分対応表 | pandas.DataFrame |
-| `info()` | バージョン・データ時点・出典 | `DatasetInfo` |
+| `get_geography(...)` | 推定境界ポリゴン | `geopandas.GeoDataFrame` |
+| `get_statistics(..., geometry=False)` | 統計・属性表（`geometry=True` で境界付き） | `DataFrame` / `GeoDataFrame` |
+| `get_population(..., geometry=False)` | 推計人口・人口密度 | `DataFrame` / `GeoDataFrame` |
+| `get_households(..., geometry=False)` | 推計世帯数・世帯密度 | `DataFrame` / `GeoDataFrame` |
+| `get_area(postal_code, municipality=None)` | 単一郵便番号の詳細属性・収録状態 | `PostalLookup` |
+| `get_geojson(postal_code, municipality=None)` | 対象レコードの境界（無断 union なし） | GeoJSON `FeatureCollection` |
+| `locate(*, lat, lon, prefecture=None)` | 推定境界による包含検索 | `LocationResult` |
+| `get_census_weights(...)` | 国勢調査小地域との面積按分ウェイト表 | `pandas.DataFrame` |
+| `get_metadata()` | バージョン・データ時点・出典 | `DatasetInfo` |
 | `download(datasets=None)` | オフライン用データ取得 | `DownloadResult` |
 | `cache_info()` | キャッシュ状態 | `CacheInfo` |
 | `clear_cache(*, version=None, all=False)` | 指定バージョンまたは全キャッシュ削除 | `None` |
@@ -105,19 +131,19 @@ gdf = client.load(pref="23")
 
 初回は必要なデータのみ Hugging Face から取得し、以後はバージョン別ローカルキャッシュを利用します。既定クライアントは初回利用時にデータ版を固定します。`offline=True` は通信を一切行いません。
 
-- `get()` / `stats()`：キャッシュ済み `japan_postal_areas.parquet` から属性列のみを列射影で読み込み（ジオメトリはロードしません）。収録状態の判定には必要に応じて `postal_status.parquet` も使用します。
-- `load()` / `geometry()` / `locate()`：`japan_postal_areas.parquet`（全国 GeoParquet）。
-- `crosswalk()`：`postal_census_crosswalk.parquet`（国勢調査小地域との対応表）。
+- `get_area()` / `get_statistics(geometry=False)` / `get_population(geometry=False)` / `get_households(geometry=False)`：キャッシュ済み `japan_postal_areas.parquet` から属性列のみを列射影で読み込み（ジオメトリはロードしません）。収録状態の判定には必要に応じて `postal_status.parquet` も使用します。
+- `get_geography()` / `get_geojson()` / `locate()` / `*(geometry=True)`：`japan_postal_areas.parquet`（全国 GeoParquet）。
+- `get_census_weights()`：`postal_census_crosswalk.parquet`（国勢調査小地域との面積按分対応表）。
 
-`pref` 等は全国ファイルの読み込みフィルタであり、初回の全国ファイル転送量は削減しません。バージョン解決には `metadata.json`、整合性検証には Hugging Face LFS SHA-256 / GitHub Releases `SHA256SUMS.txt` を利用します（GitHub Releases へのフォールバックは、版解決後の対応アセットの代替取得に限定されます）。Pandas・PyArrow・GeoPandas・Shapely はすべて標準依存です。GIS機能は追加インストールなしで利用できます。属性APIはジオメトリデータをロードしません。
+`prefecture` 等は全国ファイルの読み込みフィルタであり、初回の全国ファイル転送量は削減しません。バージョン解決には `metadata.json`、整合性検証には Hugging Face LFS SHA-256 / GitHub Releases `SHA256SUMS.txt` を利用します。
 
 ## データについて
 
-正本は [GitHub Releases](https://github.com/Krekun/jp-postal-polygons/releases)、分析用の配布先は [Hugging Face](https://huggingface.co/datasets/Krekun/jp-postal-polygons) です。[Web地図](https://postal-data.kuretan-lab.com/) でも確認できます。
+データソースは [GitHub Releases](https://github.com/Krekun/jp-postal-polygons/releases)、分析用の配布先は [Hugging Face](https://huggingface.co/datasets/Krekun/jp-postal-polygons) です。[Web地図](https://postal-data.kuretan-lab.com/) でも確認できます。
 
-元データの `confidence_level`、`quality_flags`、`is_partial`、データ時点などを保持します。人口・世帯数は2020年国勢調査を基にした推計であり、現在人口ではありません。主地図に未配分の人口があるため、単純合計は自治体総人口と一致しない場合があります。
+元データの `confidence_level`、`quality_flags`、`is_partial`、データ時点などを保持します。人口・世帯数は 2020 年国勢調査を基にした推計であり、現在人口ではありません。主地図に未配分の人口があるため、単純合計は自治体総人口と一致しない場合があります。
 
-商圏分析、地域統計、地図可視化などに利用できます。配達可否判定、登記、測量その他の公式な境界判定には利用できません。高層ビル階別番号・大口事業所個別番号などは収録対象外となる場合があります。
+商圏分析、地域統計、地図可視化などに利用できます。配達可否判定、登記、測量その他の公式な境界判定には利用できません。高層ビル階別番号・大口事業所個別番号などは収録対象外です。
 
 ## ライセンス・出典
 

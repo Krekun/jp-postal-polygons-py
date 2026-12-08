@@ -38,14 +38,14 @@ def test_hf_outage_blocks_latest_resolution(tmp_path: Path, mock_remote: tuple) 
     state.hf_down = True
     client = _make_client(tmp_path, hf_url, gh_url, version=None)
     with pytest.raises(DatasetUnavailableError):
-        client.info()
+        client.get_metadata()
 
 
 def test_hf_file_503_falls_back_to_github(tmp_path: Path, mock_remote: tuple) -> None:
     state, hf_url, gh_url = mock_remote
     state.hf_files_503 = True
     client = _make_client(tmp_path, hf_url, gh_url, version="v2026.12.1")
-    df = client.stats(pref="23")
+    df = client.get_statistics(prefecture="23")
     assert len(df) == 1
     assert df.iloc[0]["postal_code"] == "4500002"
 
@@ -58,7 +58,7 @@ def test_cross_source_hash_mismatch_raises_integrity_error(
     state.github_hash_mismatch = True
     client = _make_client(tmp_path, hf_url, gh_url, version="v2026.12.1")
     with pytest.raises(IntegrityError):
-        client.stats(pref="23")
+        client.get_statistics(prefecture="23")
 
 
 def test_corrupted_hf_download_raises_integrity_error(tmp_path: Path, mock_remote: tuple) -> None:
@@ -66,7 +66,7 @@ def test_corrupted_hf_download_raises_integrity_error(tmp_path: Path, mock_remot
     state.corrupt_hf_file = "japan_postal_areas.parquet"
     client = _make_client(tmp_path, hf_url, gh_url, version="v2026.12.1")
     with pytest.raises(IntegrityError):
-        client.load(pref="23")
+        client.get_geography(prefecture="23")
 
 
 def test_cache_hit_and_offline_mode(tmp_path: Path, mock_remote: tuple) -> None:
@@ -79,7 +79,7 @@ def test_cache_hit_and_offline_mode(tmp_path: Path, mock_remote: tuple) -> None:
     # Cache hit: explicit version offline client makes zero requests
     state.requests_log.clear()
     off_client = _make_client(tmp_path, hf_url, gh_url, version=None, offline=True)
-    res = off_client.get("0600001")
+    res = off_client.get_area("0600001")
     assert res.status == "found"
     assert state.requests_log == []
 
@@ -87,19 +87,19 @@ def test_cache_hit_and_offline_mode(tmp_path: Path, mock_remote: tuple) -> None:
 def test_offline_missing_raises(tmp_path: Path) -> None:
     client = Client(version=None, offline=True, cache_dir=tmp_path / "empty_cache")
     with pytest.raises(OfflineDataMissingError):
-        client.info()
+        client.get_metadata()
 
 
 def test_data_dir_is_strictly_local_and_validates_version(
     tmp_path: Path, synthetic_data_dir: Path
 ) -> None:
     client = Client(data_dir=synthetic_data_dir, version="v2026.12.1", offline=False)
-    info = client.info()
+    info = client.get_metadata()
     assert info.source_mode == "data_dir"
     assert info.dataset_version == "v2026.12.1"
 
     with pytest.raises(ValueError):
-        Client(data_dir=synthetic_data_dir, version="v9999.01.1").info()
+        Client(data_dir=synthetic_data_dir, version="v9999.01.1").get_metadata()
 
 
 def test_concurrent_downloads_and_clear_cache_safety(tmp_path: Path, mock_remote: tuple) -> None:
@@ -107,7 +107,7 @@ def test_concurrent_downloads_and_clear_cache_safety(tmp_path: Path, mock_remote
 
     def worker() -> str:
         c = _make_client(tmp_path, hf_url, gh_url, version="v2026.12.1")
-        return c.get("4500002").dataset_version
+        return c.get_area("4500002").dataset_version
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: worker(), range(4)))

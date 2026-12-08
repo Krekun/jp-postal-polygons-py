@@ -21,4 +21,4 @@ Always use `uv`:
 ## Guardrails
 - Do not make network calls or disk writes on `import jp_postal_polygons` or `Client()` instantiation.
 - Keep `offline=True` and `data_dir` strictly zero-network.
-- Never load `geometry` column during `get()` or `stats()`.
+- Never load `geometry` column during `get_area()` or `get_statistics`/`get_population`/`get_households(geometry=False)`.

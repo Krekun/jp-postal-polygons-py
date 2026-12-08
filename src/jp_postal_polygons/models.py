@@ -35,7 +35,11 @@ class PostalRecord:
 
 @dataclass(frozen=True)
 class PostalLookup:
-    """Result of Client.get() for a 7-digit postal code."""
+    """Result of ``get_area()`` for a 7-digit postal code.
+
+    If any record lacks an estimate, ``population_est`` / ``households_est`` is
+    ``None`` and the corresponding ``*_complete`` flag is ``False``.
+    """
 
     postal_code: str
     status: PostalStatus
@@ -80,7 +84,7 @@ class LocationResult:
 
 @dataclass(frozen=True)
 class DatasetInfo:
-    """Dataset version, provenance, license, and local cache summary."""
+    """Result of ``get_metadata()``: version, provenance, license, and cache summary."""
 
     dataset_version: str
     schema_version: str | None

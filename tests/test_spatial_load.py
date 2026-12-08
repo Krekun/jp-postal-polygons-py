@@ -1,4 +1,4 @@
-"""Tests for load(), geometry(), and locate() spatial operations."""
+"""Tests for get_geography(), get_geojson(), and locate() spatial operations."""
 
 from __future__ import annotations
 
@@ -10,19 +10,22 @@ import pytest
 from jp_postal_polygons import Client
 
 
-def test_load_and_geometry_feature_collection(synthetic_data_dir: Path) -> None:
+def test_get_geography_and_get_geojson_feature_collection(synthetic_data_dir: Path) -> None:
     client = Client(data_dir=synthetic_data_dir)
-    gdf = client.load(postal="6180000", columns=["postal_code", "municipality_code"])
+    gdf = client.get_geography(
+        postal_code="6180000",
+        columns=["postal_code", "municipality_code"],
+    )
     assert len(gdf) == 2
     assert gdf.crs is not None
     assert "geometry" in gdf.columns
 
-    # geometry() does NOT union multi-municipality records
-    fc = client.geometry("6180000")
+    # get_geojson() does NOT union multi-municipality records
+    fc = client.get_geojson("6180000")
     assert fc["type"] == "FeatureCollection"
     assert len(fc["features"]) == 2
 
-    empty_fc = client.geometry("9999999")
+    empty_fc = client.get_geojson("9999999")
     assert empty_fc == {"type": "FeatureCollection", "features": []}
 
 
@@ -44,11 +47,11 @@ def test_locate_keyword_only_and_geometry_edge_cases(synthetic_data_dir: Path) -
         client.locate(lat=136.885, lon=35.17)
 
     # Hole interior of 0600001 -> no_match
-    hole_inside = client.locate(lat=43.15, lon=141.15, pref="01")
+    hole_inside = client.locate(lat=43.15, lon=141.15, prefecture="01")
     assert hole_inside.status == "no_match"
 
     # Hole boundary of 0600001 -> found
-    hole_edge = client.locate(lat=43.1, lon=141.15, pref="01")
+    hole_edge = client.locate(lat=43.1, lon=141.15, prefecture="01")
     assert hole_edge.status == "found"
     assert hole_edge.matches[0].postal_code == "0600001"
 
