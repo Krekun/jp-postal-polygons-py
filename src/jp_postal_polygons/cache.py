@@ -20,6 +20,7 @@ from typing import Any
 from filelock import FileLock
 from platformdirs import user_cache_dir
 
+from ._version import USER_AGENT
 from .errors import DatasetUnavailableError, IntegrityError, OfflineDataMissingError
 from .models import CacheInfo, CacheVersionInfo, DownloadResult
 from .normalize import validate_version_segment
@@ -65,7 +66,14 @@ class _ProgressReporter:
         self._start = time.monotonic()
         self._last_print = 0.0
         self._lock = threading.Lock()
-        self._printed = False
+
+    def reset(self) -> None:
+        if not self._enabled:
+            return
+        with self._lock:
+            self._done = 0
+            self._start = time.monotonic()
+            self._last_print = 0.0
 
     def update(self, nbytes: int) -> None:
         if not self._enabled or nbytes <= 0:
@@ -96,7 +104,6 @@ class _ProgressReporter:
             f"{done_mb:.1f} / {total_mb:.1f} MB ({pct:.0f}%, {rate:.1f} MB/s){end}"
         )
         sys.stderr.flush()
-        self._printed = True
 
 
 def _parse_content_range(header: str | None) -> tuple[int, int, int] | None:
@@ -164,7 +171,7 @@ def _download_stream_to_temp(
     total = 0
 
     for attempt in range(max_retries):
-        headers = {"User-Agent": "jp-postal-polygons/0.1.0"}
+        headers = {"User-Agent": USER_AGENT}
         if total > 0:
             headers["Range"] = f"bytes={total}-"
         try:
@@ -172,12 +179,22 @@ def _download_stream_to_temp(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
                 cr = _parse_content_range(resp.headers.get("Content-Range"))
+                resp_total: int | None = None
+                if status == 206 and cr is not None:
+                    resp_total = cr[2]
+                elif status == 200:
+                    cl = resp.headers.get("Content-Length")
+                    if cl is not None and cl.isdigit():
+                        resp_total = int(cl)
+                target_size = expected_size if expected_size is not None else resp_total
+
                 if total > 0 and status == 206 and cr is not None and cr[0] == total:
                     mode = "ab"
                 else:
                     if total > 0:
                         hasher = hashlib.sha256()
                         total = 0
+                        progress.reset()
                     mode = "wb"
                 with tmp_path.open(mode) as f:
                     while True:
@@ -188,8 +205,8 @@ def _download_stream_to_temp(
                         hasher.update(chunk)
                         total += len(chunk)
                         progress.update(len(chunk))
-            if expected_size is not None and total < expected_size:
-                raise OSError(f"Incomplete read for {url}: got {total} of {expected_size} bytes.")
+            if target_size is not None and total < target_size:
+                raise OSError(f"Incomplete read for {url}: got {total} of {target_size} bytes.")
             progress.finish()
             digest = hasher.hexdigest().lower()
             _verify_and_raise(tmp_path, url, total, digest, expected_size, expected_sha256)
@@ -231,12 +248,11 @@ def _download_parallel_to_temp(
     try:
         # Probe Range support with the first part (0..first_end).
         first_data: bytes | None = None
-        fell_back_to_stream = False
         for attempt in range(max_retries):
             req = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": "jp-postal-polygons/0.1.0",
+                    "User-Agent": USER_AGENT,
                     "Range": f"bytes=0-{first_end}",
                 },
             )
@@ -262,7 +278,6 @@ def _download_parallel_to_temp(
                         _verify_and_raise(
                             tmp_path, url, total, digest, expected_size, expected_sha256
                         )
-                        fell_back_to_stream = True
                         return tmp_path, total, digest
                     if status == 206 and cr == (0, first_end, expected_size):
                         buf = bytearray()
@@ -291,8 +306,6 @@ def _download_parallel_to_temp(
                     break
             time.sleep(0.5 * (2**attempt))
 
-        if fell_back_to_stream:
-            raise AssertionError("unreachable")
         if first_data is None:
             raise DatasetUnavailableError(f"Failed to download {url}: {last_exc}") from last_exc
 
@@ -305,6 +318,7 @@ def _download_parallel_to_temp(
             offset = end + 1
 
         file_lock = threading.Lock()
+        abort = threading.Event()
         with tmp_path.open("w+b") as fh:
             fh.write(first_data)
 
@@ -312,10 +326,12 @@ def _download_parallel_to_temp(
                 expected_len = end - start + 1
                 part_exc: Exception | None = None
                 for attempt in range(max_retries):
+                    if abort.is_set():
+                        return
                     req = urllib.request.Request(
                         url,
                         headers={
-                            "User-Agent": "jp-postal-polygons/0.1.0",
+                            "User-Agent": USER_AGENT,
                             "Range": f"bytes={start}-{end}",
                         },
                     )
@@ -326,6 +342,8 @@ def _download_parallel_to_temp(
                                 raise OSError(f"Expected 206 for range {start}-{end}, got {status}")
                             buf = bytearray()
                             while True:
+                                if abort.is_set():
+                                    return
                                 chunk = resp.read(_CHUNK_SIZE)
                                 if not chunk:
                                     break
@@ -348,17 +366,26 @@ def _download_parallel_to_temp(
                         part_exc = exc
                         if attempt + 1 >= max_retries:
                             break
+                    if abort.is_set():
+                        return
                     time.sleep(0.5 * (2**attempt))
+                abort.set()
                 raise DatasetUnavailableError(
                     f"Failed to download range {start}-{end} of {url}: {part_exc}"
                 ) from part_exc
 
             if parts:
                 workers = min(max_workers, len(parts))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                try:
                     futures = [pool.submit(fetch_part, s, e) for s, e in parts]
                     for fut in concurrent.futures.as_completed(futures):
                         fut.result()
+                except Exception:
+                    abort.set()
+                    raise
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
 
         progress.finish()
         total, digest = _hash_file_sha256(tmp_path)

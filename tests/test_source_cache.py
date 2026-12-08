@@ -251,3 +251,119 @@ def test_stream_resume_after_partial_drop(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_parallel_download_aborts_on_part_failure(tmp_path: Path) -> None:
+    import http.server
+    import threading
+
+    from jp_postal_polygons.cache import _download_to_temp
+
+    total_size = 10240
+    part_size = 1024  # 10 parts
+    req_count = {"n": 0}
+    lock = threading.Lock()
+
+    class FailPartHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            with lock:
+                req_count["n"] += 1
+            range_hdr = self.headers.get("Range", "")
+            spec = range_hdr[len("bytes=") :]
+            start_s, _, end_s = spec.partition("-")
+            start, end = int(start_s), int(end_s)
+            if start >= part_size:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"a" * (end - start + 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FailPartHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        dest_dir = tmp_path / "abort_dl"
+        dest_dir.mkdir()
+        with pytest.raises(DatasetUnavailableError):
+            _download_to_temp(
+                f"http://127.0.0.1:{port}/file.bin",
+                dest_dir,
+                expected_sha256="0" * 64,
+                expected_size=total_size,
+                max_retries=2,
+                parallel_threshold=512,
+                part_size=part_size,
+                max_workers=2,
+            )
+        assert list(dest_dir.glob(".tmp.*")) == []
+        # 1st part + 2 retries for failing part(s), well below 1 + 9*2 = 19
+        assert req_count["n"] < 15
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stream_resume_when_expected_size_is_none(tmp_path: Path) -> None:
+    import hashlib
+    import http.server
+    import threading
+
+    from jp_postal_polygons.cache import _download_to_temp
+
+    payload = b"xyz98765" * 1024  # 8192 bytes
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    attempts = {"count": 0}
+
+    class DropWithContentLengthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload[:2500])
+                self.wfile.flush()
+                self.connection.close()
+                return
+            assert self.headers.get("Range") == "bytes=2500-"
+            rest = payload[2500:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 2500-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(rest)))
+            self.end_headers()
+            self.wfile.write(rest)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropWithContentLengthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        dest_dir = tmp_path / "resume_none"
+        dest_dir.mkdir()
+        tmp_file, total, digest = _download_to_temp(
+            f"http://127.0.0.1:{port}/file.bin",
+            dest_dir,
+            expected_sha256=expected_sha,
+            expected_size=None,
+            parallel_threshold=10**9,
+        )
+        assert attempts["count"] == 2
+        assert total == len(payload)
+        assert digest == expected_sha
+        assert tmp_file.read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()

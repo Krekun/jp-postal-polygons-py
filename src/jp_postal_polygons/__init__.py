@@ -8,6 +8,7 @@ from typing import Any
 import geopandas as gpd
 import pandas as pd
 
+from ._version import __version__
 from .client import Client
 from .errors import (
     DatasetUnavailableError,
@@ -26,8 +27,6 @@ from .models import (
     PostalLookup,
     PostalRecord,
 )
-
-__version__ = "0.1.0"
 
 _default_client: Client | None = None
 

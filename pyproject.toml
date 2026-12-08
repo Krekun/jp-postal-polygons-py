@@ -49,6 +49,14 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/jp_postal_polygons"]
 
+[tool.hatch.build.targets.sdist]
+include = [
+  "src",
+  "tests",
+  "README.md",
+  "LICENSE",
+]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 100

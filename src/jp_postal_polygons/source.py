@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._version import USER_AGENT
 from .errors import DatasetUnavailableError, IntegrityError, UnsupportedSchemaError
 from .normalize import validate_version_segment
 
@@ -53,7 +54,7 @@ class VersionCatalog:
 
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "jp-postal-polygons/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
