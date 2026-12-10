@@ -15,9 +15,11 @@ from .loader import (
     areas_to_feature_collection,
     load_areas,
     load_crosswalk,
+    load_special_postcodes,
     load_stats,
     load_status,
     to_opt_float,
+    to_opt_int,
     to_opt_str,
 )
 from .models import (
@@ -29,16 +31,20 @@ from .models import (
     PostalRecord,
     PostalStatus,
     SourceMode,
+    SpecialPostcodeKind,
+    SpecialPostcodeRecord,
 )
 from .normalize import (
     normalize_filter_values,
     normalize_municipality_code,
     normalize_postal_code,
     normalize_pref_code,
+    normalize_special_kind,
     validate_coordinates,
     validate_version_segment,
 )
 from .source import (
+    CATALOG_FORMAT_VERSION,
     DATASET_FILENAMES,
     SourceResolver,
     VersionCatalog,
@@ -122,13 +128,22 @@ class Client:
     def _resolve_dataset_path(self, dataset_name: str) -> Path:
         catalog = self._ensure_catalog()
         if self._data_dir is not None:
+            spec = catalog.files.get(dataset_name)
+            if spec is not None and spec.local_path is not None:
+                fpath = Path(spec.local_path)
+                if fpath.is_file():
+                    return fpath
             filename = DATASET_FILENAMES[dataset_name]
-            fpath = self._data_dir / filename
-            if not fpath.is_file():
-                raise OfflineDataMissingError(
-                    f"Required file {filename} not found in data_dir {self._data_dir}."
-                )
-            return fpath
+            raise OfflineDataMissingError(
+                f"Required file {filename} not found in data_dir {self._data_dir}."
+            )
+        if (
+            dataset_name == "special"
+            and catalog.catalog_format_version < CATALOG_FORMAT_VERSION
+            and not self._offline
+        ):
+            catalog = self._cache.refresh_catalog_if_stale(catalog, offline=False)
+            self._catalog = catalog
         return self._cache.ensure_dataset_file(
             catalog,
             dataset_name,
@@ -138,8 +153,11 @@ class Client:
     def _try_resolve_optional_status_path(self) -> Path | None:
         catalog = self._ensure_catalog()
         if self._data_dir is not None:
-            fpath = self._data_dir / DATASET_FILENAMES["status"]
-            return fpath if fpath.is_file() else None
+            spec = catalog.files.get("status")
+            if spec is not None and spec.local_path is not None:
+                fpath = Path(spec.local_path)
+                return fpath if fpath.is_file() else None
+            return None
         if "status" not in catalog.files:
             return None
         try:
@@ -150,6 +168,44 @@ class Client:
             )
         except (OfflineDataMissingError, DatasetUnavailableError):
             raise
+
+    def _try_resolve_optional_special_path(self) -> tuple[Path | None, str | None]:
+        catalog = self._ensure_catalog()
+        if self._data_dir is not None:
+            spec = catalog.files.get("special")
+            if spec is not None and spec.local_path is not None:
+                fpath = Path(spec.local_path)
+                if fpath.is_file():
+                    return fpath, None
+            return (
+                None,
+                "special_postcodes.parquet is unavailable in data_dir; "
+                "returning primary area result only.",
+            )
+        if catalog.catalog_format_version < CATALOG_FORMAT_VERSION and not self._offline:
+            try:
+                catalog = self._cache.refresh_catalog_if_stale(catalog, offline=False)
+                self._catalog = catalog
+            except DatasetUnavailableError as exc:
+                return (
+                    None,
+                    f"Failed to refresh cached catalog for special postcodes ({exc}); "
+                    "returning primary area result only.",
+                )
+        if "special" not in catalog.files:
+            return (
+                None,
+                f"special_postcodes.parquet is unavailable in dataset version "
+                f"{catalog.dataset_version}; returning primary area result only.",
+            )
+        return (
+            self._cache.ensure_dataset_file(
+                catalog,
+                "special",
+                offline=self._offline,
+            ),
+            None,
+        )
 
     @overload
     def get_statistics(
@@ -490,10 +546,84 @@ class Client:
             include_unallocated=include_unallocated,
         )
 
+    @overload
+    def get_special_postcodes(
+        self,
+        *,
+        prefecture: str | Sequence[str] | None = None,
+        municipality: str | Sequence[str] | None = None,
+        postal_code: str | Sequence[str] | None = None,
+        kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+        variables: Sequence[str] | None = None,
+        geometry: Literal[False] = False,
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def get_special_postcodes(
+        self,
+        *,
+        prefecture: str | Sequence[str] | None = None,
+        municipality: str | Sequence[str] | None = None,
+        postal_code: str | Sequence[str] | None = None,
+        kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+        variables: Sequence[str] | None = None,
+        geometry: Literal[True],
+    ) -> gpd.GeoDataFrame: ...
+
+    def get_special_postcodes(
+        self,
+        *,
+        prefecture: str | Sequence[str] | None = None,
+        municipality: str | Sequence[str] | None = None,
+        postal_code: str | Sequence[str] | None = None,
+        kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+        variables: Sequence[str] | None = None,
+        geometry: bool = False,
+    ) -> pd.DataFrame | gpd.GeoDataFrame:
+        """Return special postcodes (building floors, large offices, PO boxes).
+
+        Args:
+            prefecture: 2-digit prefecture code(s) as strings (e.g. ``"13"``).
+            municipality: 5-digit municipality code(s) as strings (e.g. ``"13101"``).
+            postal_code: 7-digit postal code(s) as strings (e.g. ``"980-6001"``).
+            kind: Special postcode kind(s): ``"building_floor"``, ``"large_office"``,
+                or ``"po_box"``.
+            variables: Specific column names to return. ``None`` returns all columns.
+            geometry: If ``True``, return a ``GeoDataFrame`` of representative ``Point``
+                geometries (CRS: ``OGC:CRS84``). Defaults to ``False`` (geometry column
+                is not loaded into memory).
+
+        Returns:
+            ``pandas.DataFrame`` when ``geometry=False``, or ``geopandas.GeoDataFrame``
+            when ``geometry=True``.
+
+        Notes:
+            - Available in dataset version ``v2026.12.3`` and later.
+            - Does not contain population, household, or area columns.
+            - Point coordinates are representative geocoded locations (block, town,
+              parent postal area, or municipality level), not surveyed coordinates.
+        """
+        pref_f = normalize_filter_values(prefecture, normalize_pref_code, "prefecture")
+        muni_f = normalize_filter_values(municipality, normalize_municipality_code, "municipality")
+        postal_f = normalize_filter_values(postal_code, normalize_postal_code, "postal_code")
+        kind_f = normalize_filter_values(kind, normalize_special_kind, "kind")
+        special_path = self._resolve_dataset_path("special")
+        return load_special_postcodes(
+            special_path,
+            pref=pref_f,
+            municipality=muni_f,
+            postal=postal_f,
+            kind=kind_f,
+            columns=variables,
+            geometry=geometry,
+        )
+
     def get_area(
         self,
         postal_code: str,
         municipality: str | None = None,
+        *,
+        include_special: bool = False,
     ) -> PostalLookup:
         """Look up attributes and resolution status for a single 7-digit postal code.
 
@@ -501,11 +631,15 @@ class Client:
             postal_code: 7-digit postal code string (e.g. ``"450-0002"``).
                 Integers are rejected to preserve leading zeros.
             municipality: Optional 5-digit municipality code to narrow results.
+            include_special: If ``True``, also query ``special_postcodes.parquet``
+                (building floors, large offices, PO boxes) and populate
+                ``special_records``. Defaults to ``False``.
 
         Returns:
             ``PostalLookup`` containing ``status`` (``"found"``, ``"partial"``,
-            ``"deferred"``, ``"excluded"``, ``"not_found"``, or ``"unknown"``),
-            municipality-level ``records``, and aggregated estimates.
+            ``"deferred"``, ``"excluded"``, ``"special"``, ``"not_found"``, or
+            ``"unknown"``), municipality-level ``records``, optional
+            ``special_records``, and aggregated estimates.
 
         Notes:
             - Does not load geometry into memory.
@@ -574,15 +708,80 @@ class Client:
             )
 
         records.sort(key=lambda r: (r.municipality_code, r.postal_code))
-        warnings: list[str] = []
+        warnings_list: list[str] = []
+
+        special_records: list[SpecialPostcodeRecord] = []
+        if include_special:
+            special_path, sp_warning = self._try_resolve_optional_special_path()
+            if sp_warning is not None:
+                warnings_list.append(sp_warning)
+            elif special_path is not None:
+                sp_df = load_special_postcodes(
+                    special_path,
+                    postal=(postal_norm,),
+                    municipality=(muni_norm,) if muni_norm is not None else None,
+                    geometry=False,
+                )
+                for row in sp_df.to_dict(orient="records"):
+                    special_records.append(
+                        SpecialPostcodeRecord(
+                            postal_code=str(row["postal_code"]),
+                            kind=str(row["kind"]),
+                            pref_code=str(row["pref_code"]),
+                            municipality_code=str(row["municipality_code"]),
+                            pref_raw=to_opt_str(row.get("pref_raw", "")) or "",
+                            city_raw=to_opt_str(row.get("city_raw", "")) or "",
+                            town_raw=to_opt_str(row.get("town_raw", "")) or "",
+                            address_detail_raw=to_opt_str(row.get("address_detail_raw")),
+                            office_name_raw=to_opt_str(row.get("office_name_raw")),
+                            office_kana_raw=to_opt_str(row.get("office_kana_raw")),
+                            is_pobox=bool(row.get("is_pobox", False)),
+                            building_id=to_opt_str(row.get("building_id")),
+                            building_name=to_opt_str(row.get("building_name")),
+                            floor_label=to_opt_str(row.get("floor_label")),
+                            floor_number=to_opt_int(row.get("floor_number")),
+                            parent_postal_code=to_opt_str(row.get("parent_postal_code")),
+                            location_precision=to_opt_str(row.get("location_precision", "")) or "",
+                            geocode_method=to_opt_str(row.get("geocode_method", "")) or "",
+                            geocode_reason=to_opt_str(row.get("geocode_reason", "")) or "",
+                        )
+                    )
+                special_records.sort(
+                    key=lambda r: (
+                        r.kind,
+                        r.municipality_code,
+                        r.building_id or "",
+                        r.floor_number if r.floor_number is not None else -1,
+                        r.office_name_raw or "",
+                        r.town_raw,
+                        r.address_detail_raw or "",
+                    )
+                )
+                if records:
+                    child_df = load_special_postcodes(
+                        special_path,
+                        parent_postal=(postal_norm,),
+                        municipality=(muni_norm,) if muni_norm is not None else None,
+                        columns=("postal_code",),
+                        geometry=False,
+                    )
+                    if len(child_df) > 0:
+                        warnings_list.append(
+                            f"This postal area contains {len(child_df)} building-floor special "
+                            "postcode(s); call get_special_postcodes() to inspect them."
+                        )
 
         if not records:
             if status_df is None:
-                overall_status: PostalStatus = "unknown"
-                warnings.append(
+                warnings_list.append(
                     "postal_status.parquet is unavailable; "
                     "cannot distinguish not_found from deferred/excluded."
                 )
+
+            if special_records:
+                overall_status: PostalStatus = "special"
+            elif status_df is None:
+                overall_status = "unknown"
             elif status_df.empty:
                 overall_status = "not_found"
             else:
@@ -592,6 +791,12 @@ class Client:
                 }
                 if "excluded" in mapped and len(mapped) == 1:
                     overall_status = "excluded"
+                    if not include_special:
+                        warnings_list.append(
+                            "This postal code is a building-floor special postcode; "
+                            "pass include_special=True or call get_special_postcodes() "
+                            "to retrieve it."
+                        )
                 elif "deferred" in mapped:
                     overall_status = "deferred"
                 else:
@@ -609,7 +814,8 @@ class Client:
                 population_complete=False,
                 households_complete=False,
                 search_scope=muni_norm,
-                warnings=tuple(warnings),
+                warnings=tuple(warnings_list),
+                special_records=tuple(special_records),
             )
 
         any_partial = any(r.is_partial for r in records)
@@ -623,9 +829,9 @@ class Client:
         )
         hh_total: float | None = sum(v for v in hh_values if v is not None) if hh_complete else None
         if not pop_complete:
-            warnings.append("population_est is missing in one or more records; total is None.")
+            warnings_list.append("population_est is missing in one or more records; total is None.")
         if not hh_complete:
-            warnings.append("households_est is missing in one or more records; total is None.")
+            warnings_list.append("households_est is missing in one or more records; total is None.")
 
         if any_partial or any(r.status == "partial_banchi_split" for r in records):
             overall_status = "partial"
@@ -644,7 +850,8 @@ class Client:
             population_complete=pop_complete,
             households_complete=hh_complete,
             search_scope=muni_norm,
-            warnings=tuple(warnings),
+            warnings=tuple(warnings_list),
+            special_records=tuple(special_records),
         )
 
     def get_metadata(self) -> DatasetInfo:
@@ -689,7 +896,16 @@ class Client:
                 notes=("data_dir mode is local-only; no files were downloaded.",),
             )
         catalog = self._ensure_catalog()
-        target = tuple(datasets) if datasets is not None else ("areas", "status", "crosswalk")
+        target = (
+            tuple(datasets) if datasets is not None else ("areas", "status", "crosswalk", "special")
+        )
+        if (
+            "special" in target
+            and catalog.catalog_format_version < CATALOG_FORMAT_VERSION
+            and not self._offline
+        ):
+            catalog = self._cache.refresh_catalog_if_stale(catalog, offline=False)
+            self._catalog = catalog
         return self._cache.download_datasets(catalog, target, offline=self._offline)
 
     def cache_info(self) -> CacheInfo:

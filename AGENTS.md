@@ -22,3 +22,4 @@ Always use `uv`:
 - Do not make network calls or disk writes on `import jp_postal_polygons` or `Client()` instantiation.
 - Keep `offline=True` and `data_dir` strictly zero-network.
 - Never load `geometry` column during `get_area()` or `get_statistics`/`get_population`/`get_households(geometry=False)`.
+- Write GitHub Issues and Pull Requests in Japanese (overrides the global English default).

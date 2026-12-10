@@ -25,6 +25,7 @@ from .errors import DatasetUnavailableError, IntegrityError, OfflineDataMissingE
 from .models import CacheInfo, CacheVersionInfo, DownloadResult
 from .normalize import validate_version_segment
 from .source import (
+    CATALOG_FORMAT_VERSION,
     DATASET_FILENAMES,
     FileSpec,
     SourceResolver,
@@ -506,6 +507,7 @@ class CacheManager:
         vdir = self.version_dir(catalog.dataset_version)
         vdir.mkdir(parents=True, exist_ok=True)
         payload = {
+            "catalog_format_version": catalog.catalog_format_version,
             "dataset_version": catalog.dataset_version,
             "revision": catalog.revision,
             "schema_version": catalog.schema_version,
@@ -514,6 +516,7 @@ class CacheManager:
                 k: {
                     "logical_name": f.logical_name,
                     "filename": f.filename,
+                    "remote_path": f.remote_path or f.filename,
                     "sha256": f.sha256,
                     "size": f.size,
                     "hf_url": f.hf_url,
@@ -536,6 +539,10 @@ class CacheManager:
             raise DatasetUnavailableError(f"Corrupted cached catalog {path}: {exc}") from exc
         meta = data.get("metadata", {})
         schema_ver = _validate_schema_version(meta) if isinstance(meta, dict) else None
+        if isinstance(meta, dict) and isinstance(meta.get("special"), dict):
+            _validate_schema_version(meta["special"])
+        raw_fmt = data.get("catalog_format_version", 1)
+        fmt_ver = int(raw_fmt) if isinstance(raw_fmt, int) and not isinstance(raw_fmt, bool) else 1
         files: dict[str, FileSpec] = {}
         for k, raw in data.get("files", {}).items():
             files[k] = FileSpec(
@@ -545,6 +552,7 @@ class CacheManager:
                 size=raw.get("size"),
                 hf_url=raw.get("hf_url"),
                 github_url=raw.get("github_url"),
+                remote_path=raw.get("remote_path", raw["filename"]),
             )
         return VersionCatalog(
             dataset_version=data["dataset_version"],
@@ -552,7 +560,33 @@ class CacheManager:
             schema_version=schema_ver,
             metadata=meta,
             files=files,
+            catalog_format_version=fmt_ver,
         )
+
+    def refresh_catalog_if_stale(self, catalog: VersionCatalog, *, offline: bool) -> VersionCatalog:
+        """Lazily upgrade a v0.1.0 (format < 2) cached catalog in online mode."""
+        if catalog.catalog_format_version >= CATALOG_FORMAT_VERSION or offline:
+            return catalog
+        with self._lock():
+            existing = self.load_cached_catalog(catalog.dataset_version)
+            if existing is not None and existing.catalog_format_version >= CATALOG_FORMAT_VERSION:
+                return existing
+            refreshed = self.resolver.resolve_version_catalog(catalog.dataset_version)
+            self._save_catalog(refreshed)
+            verified = self._read_verified_state(refreshed.dataset_version)
+            changed = False
+            for ds_name in list(verified.keys()):
+                spec = refreshed.files.get(ds_name)
+                if (
+                    spec is not None
+                    and spec.sha256 is not None
+                    and verified[ds_name].get("sha256") != spec.sha256
+                ):
+                    del verified[ds_name]
+                    changed = True
+            if changed:
+                self._write_verified_state(refreshed.dataset_version, verified)
+            return refreshed
 
     def get_or_resolve_catalog(self, version: str | None, *, offline: bool) -> VersionCatalog:
         """Resolve VersionCatalog for explicit or latest version."""
@@ -731,7 +765,7 @@ class CacheManager:
                     continue
                 ver = child.name
                 ds = self.cached_datasets_for_version(ver)
-                size = sum(f.stat().st_size for f in child.iterdir() if f.is_file())
+                size = sum(f.stat().st_size for f in child.rglob("*") if f.is_file())
                 versions.append(CacheVersionInfo(version=ver, datasets=ds, total_bytes=size))
                 total_all += size
         return CacheInfo(

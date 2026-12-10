@@ -26,6 +26,8 @@ from .models import (
     LocationResult,
     PostalLookup,
     PostalRecord,
+    SpecialPostcodeKind,
+    SpecialPostcodeRecord,
 )
 
 _default_client: Client | None = None
@@ -38,18 +40,27 @@ def _get_default_client() -> Client:
     return _default_client
 
 
-def get_area(postal_code: str, municipality: str | None = None) -> PostalLookup:
+def get_area(
+    postal_code: str,
+    municipality: str | None = None,
+    *,
+    include_special: bool = False,
+) -> PostalLookup:
     """Look up attributes and resolution status for a single 7-digit postal code.
 
     Args:
         postal_code: 7-digit postal code string (e.g. ``"450-0002"``).
             Integers are rejected to preserve leading zeros.
         municipality: Optional 5-digit municipality code to narrow results.
+        include_special: If ``True``, also query ``special_postcodes.parquet``
+            (building floors, large offices, PO boxes) and populate
+            ``special_records``. Defaults to ``False``.
 
     Returns:
         ``PostalLookup`` containing ``status`` (``"found"``, ``"partial"``,
-        ``"deferred"``, ``"excluded"``, ``"not_found"``, or ``"unknown"``),
-        municipality-level ``records``, and aggregated estimates.
+        ``"deferred"``, ``"excluded"``, ``"special"``, ``"not_found"``, or
+        ``"unknown"``), municipality-level ``records``, optional
+        ``special_records``, and aggregated estimates.
 
     Notes:
         - Does not load geometry into memory.
@@ -59,7 +70,79 @@ def get_area(postal_code: str, municipality: str | None = None) -> PostalLookup:
         >>> area = jpp.get_area("450-0002")
         >>> area.status, area.population_est
     """
-    return _get_default_client().get_area(postal_code, municipality=municipality)
+    return _get_default_client().get_area(
+        postal_code,
+        municipality=municipality,
+        include_special=include_special,
+    )
+
+
+@overload
+def get_special_postcodes(
+    *,
+    prefecture: str | Sequence[str] | None = None,
+    municipality: str | Sequence[str] | None = None,
+    postal_code: str | Sequence[str] | None = None,
+    kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+    variables: Sequence[str] | None = None,
+    geometry: Literal[False] = False,
+) -> pd.DataFrame: ...
+
+
+@overload
+def get_special_postcodes(
+    *,
+    prefecture: str | Sequence[str] | None = None,
+    municipality: str | Sequence[str] | None = None,
+    postal_code: str | Sequence[str] | None = None,
+    kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+    variables: Sequence[str] | None = None,
+    geometry: Literal[True],
+) -> gpd.GeoDataFrame: ...
+
+
+def get_special_postcodes(
+    *,
+    prefecture: str | Sequence[str] | None = None,
+    municipality: str | Sequence[str] | None = None,
+    postal_code: str | Sequence[str] | None = None,
+    kind: SpecialPostcodeKind | Sequence[SpecialPostcodeKind] | None = None,
+    variables: Sequence[str] | None = None,
+    geometry: bool = False,
+) -> pd.DataFrame | gpd.GeoDataFrame:
+    """Return special postcodes (building floors, large offices, PO boxes).
+
+    Args:
+        prefecture: 2-digit prefecture code(s) as strings (e.g. ``"13"``).
+        municipality: 5-digit municipality code(s) as strings (e.g. ``"13101"``).
+        postal_code: 7-digit postal code(s) as strings (e.g. ``"980-6001"``).
+        kind: Special postcode kind(s): ``"building_floor"``, ``"large_office"``,
+            or ``"po_box"``.
+        variables: Specific column names to return. ``None`` returns all columns.
+        geometry: If ``True``, return a ``GeoDataFrame`` of representative ``Point``
+            geometries (CRS: ``OGC:CRS84``). Defaults to ``False``.
+
+    Returns:
+        ``pandas.DataFrame`` when ``geometry=False``, or ``geopandas.GeoDataFrame``
+        when ``geometry=True``.
+    """
+    if geometry:
+        return _get_default_client().get_special_postcodes(
+            prefecture=prefecture,
+            municipality=municipality,
+            postal_code=postal_code,
+            kind=kind,
+            variables=variables,
+            geometry=True,
+        )
+    return _get_default_client().get_special_postcodes(
+        prefecture=prefecture,
+        municipality=municipality,
+        postal_code=postal_code,
+        kind=kind,
+        variables=variables,
+        geometry=False,
+    )
 
 
 @overload
@@ -362,7 +445,7 @@ def get_metadata() -> DatasetInfo:
 
 
 def download(datasets: Sequence[str] | None = None) -> DownloadResult:
-    """Pre-download dataset files (``areas``, ``status``, ``crosswalk``) into local cache."""
+    """Pre-download dataset files (areas, status, crosswalk, special) into local cache."""
     return _get_default_client().download(datasets=datasets)
 
 
@@ -385,6 +468,7 @@ __all__ = [
     "IntegrityError",
     "UnsupportedSchemaError",
     "PostalRecord",
+    "SpecialPostcodeRecord",
     "PostalLookup",
     "LocationMatch",
     "LocationResult",
@@ -393,6 +477,7 @@ __all__ = [
     "CacheVersionInfo",
     "CacheInfo",
     "get_area",
+    "get_special_postcodes",
     "get_statistics",
     "get_population",
     "get_households",
