@@ -7,6 +7,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,10 +20,19 @@ DEFAULT_HF_BASE_URL = "https://huggingface.co"
 DEFAULT_GITHUB_BASE_URL = "https://github.com"
 REPO_ID = "Krekun/jp-postal-polygons"
 
+CATALOG_FORMAT_VERSION = 2
+
 DATASET_FILENAMES: dict[str, str] = {
     "areas": "japan_postal_areas.parquet",
     "status": "postal_status.parquet",
     "crosswalk": "postal_census_crosswalk.parquet",
+    "special": "special_postcodes.parquet",
+}
+DATASET_REMOTE_PATHS: dict[str, str] = {
+    "areas": "japan_postal_areas.parquet",
+    "status": "postal_status.parquet",
+    "crosswalk": "postal_census_crosswalk.parquet",
+    "special": "special/special_postcodes.parquet",
 }
 FILENAME_TO_DATASET: dict[str, str] = {v: k for k, v in DATASET_FILENAMES.items()}
 
@@ -40,6 +50,8 @@ class FileSpec:
     size: int | None
     hf_url: str | None
     github_url: str | None
+    remote_path: str | None = None
+    local_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +63,7 @@ class VersionCatalog:
     schema_version: str | None
     metadata: dict[str, Any]
     files: dict[str, FileSpec]
+    catalog_format_version: int = CATALOG_FORMAT_VERSION
 
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> bytes:
@@ -154,10 +167,13 @@ class SourceResolver:
                     return tag["targetCommit"]
         return version
 
-    def _fetch_hf_tree(self, revision: str) -> list[dict[str, Any]]:
+    def _fetch_hf_tree(self, revision: str, *, subpath: str | None = None) -> list[dict[str, Any]]:
         """Fetch all entries from HF Tree API, following pagination if present."""
         rev_q = urllib.parse.quote(revision, safe="")
         base = f"{self.hf_base_url}/api/datasets/{REPO_ID}/tree/{rev_q}"
+        if subpath is not None:
+            sub_q = urllib.parse.quote(subpath.strip("/"), safe="/")
+            base = f"{base}/{sub_q}"
         entries: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
@@ -212,9 +228,28 @@ class SourceResolver:
             e["path"]: e for e in tree_entries if isinstance(e.get("path"), str)
         }
 
+        special_dir = by_path.get("special")
+        if special_dir is not None and special_dir.get("type") == "directory":
+            special_entries = self._fetch_hf_tree(revision, subpath="special")
+            for entry in special_entries:
+                path = entry.get("path")
+                if isinstance(path, str):
+                    by_path[path] = entry
+
+        if "special/metadata.json" in by_path:
+            special_meta_url = self.hf_resolve_url(revision, "special/metadata.json")
+            special_meta = _http_get_json(special_meta_url, timeout=self.timeout)
+            if not isinstance(special_meta, dict):
+                raise DatasetUnavailableError(
+                    f"Invalid special/metadata.json at {special_meta_url}."
+                )
+            _validate_schema_version(special_meta)
+            meta = {**meta, "special": special_meta}
+
         files: dict[str, FileSpec] = {}
         for logical_name, filename in DATASET_FILENAMES.items():
-            entry = by_path.get(filename)
+            remote_path = DATASET_REMOTE_PATHS[logical_name]
+            entry = by_path.get(remote_path)
             if entry is None:
                 continue
             lfs = entry.get("lfs")
@@ -235,8 +270,9 @@ class SourceResolver:
                 filename=filename,
                 sha256=sha256,
                 size=size_int,
-                hf_url=self.hf_resolve_url(revision, filename),
+                hf_url=self.hf_resolve_url(revision, remote_path),
                 github_url=gh_url,
+                remote_path=remote_path,
             )
 
         return VersionCatalog(
@@ -245,6 +281,7 @@ class SourceResolver:
             schema_version=schema_ver,
             metadata=meta,
             files=files,
+            catalog_format_version=CATALOG_FORMAT_VERSION,
         )
 
     @staticmethod
@@ -300,18 +337,49 @@ def inspect_local_data_dir(data_dir: Path, *, expected_version: str | None) -> V
     else:
         resolved_version = meta_ver or "unknown"
 
+    special_meta_path = data_dir / "special" / "metadata.json"
+    if special_meta_path.is_file():
+        try:
+            loaded_sp = json.loads(special_meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DatasetUnavailableError(f"Failed to read {special_meta_path}: {exc}") from exc
+        if not isinstance(loaded_sp, dict):
+            raise DatasetUnavailableError(f"Invalid special/metadata.json in {data_dir}.")
+        _validate_schema_version(loaded_sp)
+        meta = {**meta, "special": loaded_sp}
+
     files: dict[str, FileSpec] = {}
     for logical_name, filename in DATASET_FILENAMES.items():
-        fpath = data_dir / filename
-        if fpath.is_file():
-            files[logical_name] = FileSpec(
-                logical_name=logical_name,
-                filename=filename,
-                sha256=None,
-                size=fpath.stat().st_size,
-                hf_url=None,
-                github_url=None,
-            )
+        if logical_name == "special":
+            nested_path = data_dir / "special" / filename
+            flat_path = data_dir / filename
+            if nested_path.is_file() and flat_path.is_file():
+                warnings.warn(
+                    f"Both {nested_path} and {flat_path} exist in data_dir; using {nested_path}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                fpath = nested_path
+            elif nested_path.is_file():
+                fpath = nested_path
+            elif flat_path.is_file():
+                fpath = flat_path
+            else:
+                continue
+        else:
+            fpath = data_dir / filename
+            if not fpath.is_file():
+                continue
+        files[logical_name] = FileSpec(
+            logical_name=logical_name,
+            filename=filename,
+            sha256=None,
+            size=fpath.stat().st_size,
+            hf_url=None,
+            github_url=None,
+            remote_path=DATASET_REMOTE_PATHS[logical_name],
+            local_path=str(fpath),
+        )
 
     return VersionCatalog(
         dataset_version=resolved_version,
@@ -319,4 +387,5 @@ def inspect_local_data_dir(data_dir: Path, *, expected_version: str | None) -> V
         schema_version=schema_ver,
         metadata=meta,
         files=files,
+        catalog_format_version=CATALOG_FORMAT_VERSION,
     )

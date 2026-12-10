@@ -17,6 +17,7 @@ from .errors import UnsupportedSchemaError
 REQUIRED_AREAS_ATTR_COLS = ("postal_code", "pref_code", "municipality_code")
 REQUIRED_CROSSWALK_COLS = ("postal_code", "census_key", "municipality_code")
 REQUIRED_STATUS_COLS = ("municipality", "postcode", "status")
+REQUIRED_SPECIAL_BASE_COLS = ("kind", "municipality_code", "pref_code")
 
 
 def _build_pa_filter(
@@ -180,6 +181,106 @@ def load_crosswalk(
     return df
 
 
+def load_special_postcodes(
+    special_path: Path,
+    *,
+    pref: tuple[str, ...] | None = None,
+    municipality: tuple[str, ...] | None = None,
+    postal: tuple[str, ...] | None = None,
+    parent_postal: tuple[str, ...] | None = None,
+    kind: tuple[str, ...] | None = None,
+    columns: Sequence[str] | None = None,
+    geometry: bool = False,
+) -> pd.DataFrame | gpd.GeoDataFrame:
+    """Load special_postcodes.parquet with filter pushdown and column normalization.
+
+    Internally supports both ``postcode``/``parent_postcode`` and unified
+    ``postal_code``/``parent_postal_code`` schemas, always returning
+    ``postal_code`` / ``parent_postal_code`` columns.
+    """
+    pf = pq.ParquetFile(special_path)
+    schema_names = pf.schema_arrow.names
+    raw_postal_col = "postal_code" if "postal_code" in schema_names else "postcode"
+    raw_parent_col = (
+        "parent_postal_code" if "parent_postal_code" in schema_names else "parent_postcode"
+    )
+
+    required: list[str] = [raw_postal_col, *REQUIRED_SPECIAL_BASE_COLS]
+    if geometry:
+        required.append("geometry")
+    _check_required_columns(schema_names, required, "special_postcodes.parquet")
+
+    alias_to_raw: dict[str, str] = {
+        "postal_code": raw_postal_col,
+        "postcode": raw_postal_col,
+        "parent_postal_code": raw_parent_col,
+        "parent_postcode": raw_parent_col,
+    }
+    mapped_cols: list[str] | None = None
+    if columns is not None:
+        mapped_cols = [alias_to_raw.get(col, col) for col in columns]
+
+    exprs: list[pc.Expression] = []
+    base_filter = _build_pa_filter(
+        pref_col="pref_code",
+        muni_col="municipality_code",
+        postal_col=raw_postal_col,
+        pref=pref,
+        municipality=municipality,
+        postal=postal,
+    )
+    if base_filter is not None:
+        exprs.append(base_filter)
+    if kind is not None:
+        exprs.append(pc.field("kind").isin(list(kind)))
+    if parent_postal is not None:
+        if raw_parent_col not in schema_names:
+            empty_cols = (
+                [c for c in schema_names if c != "geometry"]
+                if mapped_cols is None
+                else _validate_columns(schema_names, mapped_cols, forbid={"geometry"})
+            )
+            rename_empty = {
+                raw_postal_col: "postal_code",
+                raw_parent_col: "parent_postal_code",
+            }
+            return pd.DataFrame(columns=[rename_empty.get(c, c) for c in empty_cols])
+        exprs.append(pc.field(raw_parent_col).isin(list(parent_postal)))
+
+    pa_filter: pc.Expression | None = None
+    if exprs:
+        pa_filter = exprs[0]
+        for expr in exprs[1:]:
+            pa_filter = pa_filter & expr
+
+    rename_map: dict[str, str] = {}
+    if raw_postal_col != "postal_code":
+        rename_map[raw_postal_col] = "postal_code"
+    if raw_parent_col != "parent_postal_code":
+        rename_map[raw_parent_col] = "parent_postal_code"
+
+    if geometry:
+        read_cols: list[str] | None = None
+        if mapped_cols is not None:
+            validated = _validate_columns(schema_names, mapped_cols)
+            if "geometry" not in validated:
+                validated.append("geometry")
+            read_cols = validated
+        gdf = gpd.read_parquet(special_path, columns=read_cols, filters=pa_filter)
+        if gdf.crs is None:
+            gdf = gdf.set_crs("OGC:CRS84")
+        if rename_map:
+            gdf = gdf.rename(columns={k: v for k, v in rename_map.items() if k in gdf.columns})
+        return gdf
+
+    out_cols = _validate_columns(schema_names, mapped_cols, forbid={"geometry"})
+    table = pq.read_table(special_path, columns=out_cols, filters=pa_filter)
+    df = table.to_pandas()
+    if rename_map:
+        df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+    return df
+
+
 def areas_to_feature_collection(gdf: gpd.GeoDataFrame) -> dict[str, Any]:
     """Convert GeoDataFrame rows to a GeoJSON FeatureCollection without unioning."""
     if gdf.empty:
@@ -201,6 +302,12 @@ def to_opt_float(value: Any) -> float | None:
     if is_na_scalar(value):
         return None
     return float(value)
+
+
+def to_opt_int(value: Any) -> int | None:
+    if is_na_scalar(value):
+        return None
+    return int(value)
 
 
 def to_opt_str(value: Any) -> str | None:

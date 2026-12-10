@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 
 _HYPHEN_RE = re.compile(r"[-‐‑‒–—―−ー－\s]+")
 _VERSION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+VALID_SPECIAL_KINDS: frozenset[str] = frozenset({"building_floor", "large_office", "po_box"})
 
 
 def _require_str(value: object, name: str) -> str:
@@ -44,6 +45,15 @@ def normalize_municipality_code(value: str) -> str:
     text = _require_str(value, "municipality")
     if len(text) != 5 or not text.isdigit():
         raise ValueError(f"Invalid municipality code {value!r}: expected 5 digits.")
+    return text
+
+
+def normalize_special_kind(value: str) -> str:
+    """Validate and normalize a special postcode kind."""
+    text = _require_str(value, "kind").lower()
+    if text not in VALID_SPECIAL_KINDS:
+        valid = ", ".join(sorted(VALID_SPECIAL_KINDS))
+        raise ValueError(f"Invalid kind {value!r}: expected one of {valid}.")
     return text
 
 

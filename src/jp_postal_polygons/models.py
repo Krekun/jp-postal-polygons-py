@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-PostalStatus = Literal["found", "partial", "deferred", "excluded", "not_found", "unknown"]
+PostalStatus = Literal[
+    "found", "partial", "deferred", "excluded", "special", "not_found", "unknown"
+]
 LocationStatus = Literal["found", "ambiguous", "no_match"]
-DatasetName = Literal["areas", "status", "crosswalk"]
+DatasetName = Literal["areas", "status", "crosswalk", "special"]
+SpecialPostcodeKind = Literal["building_floor", "large_office", "po_box"]
 SourceMode = Literal["remote", "offline", "data_dir"]
 
 
@@ -34,6 +37,31 @@ class PostalRecord:
 
 
 @dataclass(frozen=True)
+class SpecialPostcodeRecord:
+    """Single special postcode attribute record (building floor, large office, or PO box)."""
+
+    postal_code: str
+    kind: str
+    pref_code: str
+    municipality_code: str
+    pref_raw: str
+    city_raw: str
+    town_raw: str
+    address_detail_raw: str | None
+    office_name_raw: str | None
+    office_kana_raw: str | None
+    is_pobox: bool
+    building_id: str | None
+    building_name: str | None
+    floor_label: str | None
+    floor_number: int | None
+    parent_postal_code: str | None
+    location_precision: str
+    geocode_method: str
+    geocode_reason: str
+
+
+@dataclass(frozen=True)
 class PostalLookup:
     """Result of ``get_area()`` for a 7-digit postal code.
 
@@ -53,6 +81,7 @@ class PostalLookup:
     households_complete: bool
     search_scope: str | None = None
     warnings: tuple[str, ...] = ()
+    special_records: tuple[SpecialPostcodeRecord, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -62,6 +62,27 @@ print(result.status, result.matches)
 
 境界上や重複領域では複数候補（`status="ambiguous"`）を返します。検索結果は推定区域に基づき、正式な配達先郵便番号を保証しません。
 
+## 特殊郵便番号（高層ビル階層別・大口事業所・私書箱）
+
+データセット `v2026.12.3` 以降では、2D 町域ポリゴンに含まれない **高層ビル階層別（`building_floor`）**・**大口事業所個別番号（`large_office`）**・**私書箱（`po_box`）** を代表点データとして取得できます（約 2 MB、人口・世帯数・面積列なし）。
+
+```python
+import jp_postal_polygons as jpp
+
+# 特殊郵便番号を一覧取得（geometry=False は軽量な DataFrame）
+df = jpp.get_special_postcodes(prefecture="13", kind="building_floor")
+
+# geometry=True で代表点（Point, OGC:CRS84）付きの GeoDataFrame を取得
+gdf = jpp.get_special_postcodes(postal_code="060-8406", geometry=True)
+
+# get_area() に include_special=True を指定すると、特殊郵便番号も解決して special_records に格納
+area = jpp.get_area("980-6001", include_special=True)
+print(area.status, area.special_records[0].building_name, area.special_records[0].floor_label)
+```
+
+- 座標は街区・町字・親郵便番号面・自治体面の代表点であり、測量実測座標ではありません。
+- `get_area(..., include_special=True)` で親町域ポリゴン（例: `980-0021`）を照会した場合、高層ビル階層別郵便番号を内包していれば `warnings` に件数が通知されます。
+
 ## 面積按分と国勢調査ウェイト表（`get_census_weights`）とは？
 
 ### なぜ「面積按分」が必要なのか
@@ -118,7 +139,8 @@ gdf = client.get_geography(prefecture="23")
 | `get_statistics(..., geometry=False)` | 統計・属性表（`geometry=True` で境界付き） | `DataFrame` / `GeoDataFrame` |
 | `get_population(..., geometry=False)` | 推計人口・人口密度 | `DataFrame` / `GeoDataFrame` |
 | `get_households(..., geometry=False)` | 推計世帯数・世帯密度 | `DataFrame` / `GeoDataFrame` |
-| `get_area(postal_code, municipality=None)` | 単一郵便番号の詳細属性・収録状態 | `PostalLookup` |
+| `get_area(postal_code, municipality=None, *, include_special=False)` | 単一郵便番号の詳細属性・収録状態（`include_special=True` で特殊系も照会） | `PostalLookup` |
+| `get_special_postcodes(..., geometry=False)` | 特殊郵便番号（高層ビル階層別・大口事業所・私書箱） | `DataFrame` / `GeoDataFrame` |
 | `get_geojson(postal_code, municipality=None)` | 対象レコードの境界（無断 union なし） | GeoJSON `FeatureCollection` |
 | `locate(*, lat, lon, prefecture=None)` | 推定境界による包含検索 | `LocationResult` |
 | `get_census_weights(...)` | 国勢調査小地域との面積按分ウェイト表 | `pandas.DataFrame` |
@@ -134,6 +156,7 @@ gdf = client.get_geography(prefecture="23")
 - `get_area()` / `get_statistics(geometry=False)` / `get_population(geometry=False)` / `get_households(geometry=False)`：キャッシュ済み `japan_postal_areas.parquet` から属性列のみを列射影で読み込み（ジオメトリはロードしません）。収録状態の判定には必要に応じて `postal_status.parquet` も使用します。
 - `get_geography()` / `get_geojson()` / `locate()` / `*(geometry=True)`：`japan_postal_areas.parquet`（全国 GeoParquet）。
 - `get_census_weights()`：`postal_census_crosswalk.parquet`（国勢調査小地域との面積按分対応表）。
+- `get_special_postcodes()` / `get_area(..., include_special=True)`：`special/special_postcodes.parquet`（約 2 MB、`v2026.12.3` 以降。`geometry=False` や `get_area()` ではジオメトリ列を読み込みません）。
 
 `prefecture` 等は全国ファイルの読み込みフィルタであり、初回の全国ファイル転送量は削減しません。バージョン解決には `metadata.json`、整合性検証には Hugging Face LFS SHA-256 / GitHub Releases `SHA256SUMS.txt` を利用します。
 
@@ -143,7 +166,7 @@ gdf = client.get_geography(prefecture="23")
 
 元データの `confidence_level`、`quality_flags`、`is_partial`、データ時点などを保持します。人口・世帯数は 2020 年国勢調査を基にした推計であり、現在人口ではありません。主地図に未配分の人口があるため、単純合計は自治体総人口と一致しない場合があります。
 
-商圏分析、地域統計、地図可視化などに利用できます。配達可否判定、登記、測量その他の公式な境界判定には利用できません。高層ビル階別番号・大口事業所個別番号などは収録対象外です。
+商圏分析、地域統計、地図可視化などに利用できます。配達可否判定、登記、測量その他の公式な境界判定には利用できません。高層ビル階層別・大口事業所個別番号・私書箱は 2D 町域ポリゴン（`japan_postal_areas.parquet`）の対象外ですが、`v2026.12.3` 以降は `get_special_postcodes()` / `get_area(..., include_special=True)` から代表点データとして参照できます。
 
 ## ライセンス・出典
 
