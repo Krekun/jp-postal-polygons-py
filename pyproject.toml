@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jp-postal-polygons"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight Python client for Japanese 7-digit postal code estimated polygons and census-allocated statistics."
 readme = "README.md"
 license = { text = "MIT" }
